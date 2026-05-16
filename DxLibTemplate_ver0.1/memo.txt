@@ -1,0 +1,345 @@
+﻿#include "dxlib.h"
+#include "const.h"
+#include "keyManager.h"
+#include "Float2.h"
+#include <math.h>
+
+// ---------------------------------------------------------
+// 定数定義
+// ---------------------------------------------------------
+const int BOARD_ROWS = 12; // 盤面の行数
+const int BOARD_COLS = 8;  // 盤面の列数
+
+enum {
+	RED = 0,
+	GREEN = 1,
+	BLUE,
+	WHITE,
+	COLOR_MAX	// 色の数を表す定数
+};
+
+int ballColors[] = {
+	GetColor(255, 0, 0),    // RED
+	GetColor(0, 255, 0),    // GREEN
+	GetColor(0, 0, 255),    // BLUE
+	GetColor(255, 255, 255) // WHITE
+};
+
+// 玉の動作状態
+enum {
+	MODE_STOP = 0,	// 玉が止まっている状態
+	MODE_MOVE = 1,	// 玉が移動している状態
+	MODE_LANDED = 2,// 玉が盤面に着地した状態
+	MODE_WAIT = 3,	// 玉が次の行動を待っている状態
+};
+
+// ---------------------------------------------------------
+// 構造体定義
+// ---------------------------------------------------------
+// ボールの配置データを表す構造体
+struct InitBall {
+	int row;    // 何行目か (0〜)
+	int col;    // 何列目か (0〜)
+	int color;  // 色
+};
+
+// 発射する弾（ボール）の情報をまとめた構造体
+struct Bullet {
+	float x;        // X座標
+	float y;        // Y座標
+	float vx;       // X方向の移動速度
+	float vy;       // Y方向の移動速度
+	float angle;    // 発射角度
+	int colorIndex; // 弾の色番号
+	int mode;       // 弾の状態(MODE_STOPなど)
+};
+
+// ゲーム全体のレイアウトに関する情報をまとめた構造体
+struct GameLayout {
+	float circleX;      // 発射台（円）のX座標
+	float circleY;      // 発射台（円）のY座標
+	float circleRadius; // ボールの半径
+	float boardStartX;  // 盤面の描画開始X座標
+	float boardStartY;  // 盤面の描画開始Y座標
+	float leftWallX;    // 左の壁のX座標
+	float rightWallX;   // 右の壁のX座標
+};
+
+// ---------------------------------------------------------
+// 関数プロトタイプ宣言
+// ---------------------------------------------------------
+void InitializeBoard(int board[BOARD_ROWS][BOARD_COLS], Float2 boardPos[BOARD_ROWS][BOARD_COLS], const GameLayout& layout);
+void InputProcess(Bullet* pBullet, const GameLayout& layout);
+void UpdateBullet(Bullet* pBullet, int board[BOARD_ROWS][BOARD_COLS], const Float2 boardPos[BOARD_ROWS][BOARD_COLS], const GameLayout& layout);
+void DrawGame(const Bullet& bullet, int board[BOARD_ROWS][BOARD_COLS], const GameLayout& layout, int bgHandle);
+
+
+// =========================================================
+// メイン関数
+// =========================================================
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow)
+{
+	SetGraphMode(WINDOW_WIDTH, WINDOW_HEIGHT, 32);
+	ChangeWindowMode(true);
+	if (DxLib_Init() == -1) return -1;
+	SetDrawScreen(DX_SCREEN_BACK);
+
+	// システム初期化
+	initKeyManager();
+
+	// --- 変数の初期化 ---
+	GameLayout layout;
+	layout.circleRadius = 17.5f;
+	layout.circleX = WINDOW_WIDTH / 2.0f;
+	layout.circleY = WINDOW_HEIGHT / 1.2f;
+	layout.boardStartX = WINDOW_WIDTH / 2.0f - (BOARD_COLS * layout.circleRadius * 2) / 2.0f + layout.circleRadius;
+	layout.boardStartY = 67.0f;
+	layout.leftWallX = layout.boardStartX - layout.circleRadius;
+	layout.rightWallX = layout.boardStartX + (BOARD_COLS - 1) * layout.circleRadius * 2 + layout.circleRadius;
+
+	// 盤面データ
+	int board[BOARD_ROWS][BOARD_COLS];
+	Float2 boardPos[BOARD_ROWS][BOARD_COLS];
+	InitializeBoard(board, boardPos, layout);
+
+	// 弾データ（ポインターを使って後で書き換えるため、構造体でまとめる）
+	Bullet bullet;
+	bullet.x = layout.circleX;
+	bullet.y = layout.circleY;
+	bullet.vx = 0.0f;
+	bullet.vy = 0.0f;
+	bullet.angle = -3.141592f / 2.0f;
+	bullet.colorIndex = GetRand(COLOR_MAX - 1);
+	bullet.mode = MODE_STOP;
+
+	// 画像読み込み（ループの外に出すことで動作を軽くします）
+	int buckground_01 = LoadGraph("data/stage1.png");
+
+	// --- メインループ ---
+	while (ProcessMessage() == 0 && CheckHitKey(KEY_INPUT_ESCAPE) == 0)
+	{
+		// システム更新
+		updateKeyState();
+
+		// 1. 入力処理（ポインター pBullet を渡して中身を書き換える）
+		InputProcess(&bullet, layout);
+
+		// 2. 更新処理（移動や当たり判定。ここでもポインターを使って弾の状態を更新）
+		UpdateBullet(&bullet, board, boardPos, layout);
+
+		// 3. 描画処理
+		clsDx();
+		ClearDrawScreen();
+		
+		DrawGame(bullet, board, layout, buckground_01);
+		
+		ScreenFlip();
+	}
+
+	DxLib_End();
+	return 0;
+}
+
+
+// =========================================================
+// 各関数の実装
+// =========================================================
+
+// 盤面の初期化
+void InitializeBoard(int board[BOARD_ROWS][BOARD_COLS], Float2 boardPos[BOARD_ROWS][BOARD_COLS], const GameLayout& layout)
+{
+	// 最初すべて-1(空)で初期化＆座標計算
+	for (int row = 0; row < BOARD_ROWS; ++row) {
+		int colsInRow = (row % 2 == 1) ? BOARD_COLS - 1 : BOARD_COLS;
+		for (int col = 0; col < BOARD_COLS; ++col) {
+			board[row][col] = -1; 
+			if (col < colsInRow) {
+				float offsetX = (row % 2 == 1) ? layout.circleRadius : 0.0f;
+				boardPos[row][col].x = layout.boardStartX + col * (layout.circleRadius * 2) + offsetX;
+				boardPos[row][col].y = layout.boardStartY + row * (layout.circleRadius * 1.8f);
+			}
+		}
+	}
+
+	// 初期配置データ
+	InitBall initialBalls[] = {
+		{ 0, 0, 0 }, { 0, 1, 1 }, { 0, 2, 2 }, { 0, 3, 3 }, { 0, 4, 0 },
+		{ 1, 0, 1 }, { 1, 1, 2 }, { 1, 2, 3 }, { 2, 0, 0 }, { 2, 1, 1 }
+	};
+	int numBalls = sizeof(initialBalls) / sizeof(InitBall);
+	for (int i = 0; i < numBalls; ++i) {
+		int r = initialBalls[i].row;
+		int c = initialBalls[i].col;
+		if (r >= 0 && r < BOARD_ROWS && c >= 0 && c < BOARD_COLS) {
+			board[r][c] = initialBalls[i].color;
+		}
+	}
+}
+
+// プレイヤーの入力処理
+// ※ 引数 `Bullet* pBullet` はポインターです。呼び出し元の `bullet` を直接操作します。
+void InputProcess(Bullet* pBullet, const GameLayout& layout)
+{
+	// 左右キーで発射角度の調整
+	// ポインターの中身にアクセスするには `->`（アロー演算子）を使います。
+	if (CheckHitKey(KEY_INPUT_LEFT)) {
+		pBullet->angle -= 0.05f;
+		if (pBullet->angle < -3.141592f / 1.2f) pBullet->angle = -3.141592f / 1.2f;
+	}
+	if (CheckHitKey(KEY_INPUT_RIGHT)) {
+		pBullet->angle += 0.05f;
+		if (pBullet->angle > -3.141592f / 5.8f) pBullet->angle = -3.141592f / 5.8f;
+	}
+
+	// 弾が止まっている時にスペースキーで発射
+	if (pBullet->mode == MODE_STOP) {
+		if (pushHitKey(KEY_INPUT_SPACE)) {
+			pBullet->mode = MODE_MOVE;
+			
+			// 弾の初期位置を円の先端に設定
+			pBullet->x = layout.circleX + cos(pBullet->angle) * layout.circleRadius;
+			pBullet->y = layout.circleY + sin(pBullet->angle) * layout.circleRadius;
+			
+			// 速度を設定
+			float speed = 10.0f;
+			pBullet->vx = cos(pBullet->angle) * speed;
+			pBullet->vy = sin(pBullet->angle) * speed;
+		}
+	}
+}
+
+// 弾の移動と当たり判定
+// ※ ここでも `Bullet* pBullet` を使い、座標や状態を直接更新します。
+void UpdateBullet(Bullet* pBullet, int board[BOARD_ROWS][BOARD_COLS], const Float2 boardPos[BOARD_ROWS][BOARD_COLS], const GameLayout& layout)
+{
+	switch (pBullet->mode)
+	{
+	case MODE_MOVE:
+	{
+		// 弾の移動
+		pBullet->x += pBullet->vx;
+		pBullet->y += pBullet->vy;
+
+		// 左右の壁で反射
+		if (pBullet->x < layout.leftWallX || pBullet->x > layout.rightWallX) {
+			pBullet->vx = -pBullet->vx; // X速度を反転
+			// 壁にめり込まないように修正
+			if (pBullet->x < layout.leftWallX) pBullet->x = layout.leftWallX;
+			if (pBullet->x > layout.rightWallX) pBullet->x = layout.rightWallX;
+		}
+
+		bool isHit = false;
+
+		// 天井に当たったか判定
+		if (pBullet->y <= layout.boardStartY - layout.circleRadius) {
+			isHit = true;
+		}
+
+		// 盤面上の他のボールとの当たり判定
+		for (int row = 0; row < BOARD_ROWS; ++row) {
+			int colsInRow = (row % 2 == 1) ? BOARD_COLS - 1 : BOARD_COLS;
+			for (int col = 0; col < colsInRow; ++col) {
+				if (board[row][col] != -1) {
+					float dx = pBullet->x - boardPos[row][col].x;
+					float dy = pBullet->y - boardPos[row][col].y;
+					float dist = sqrtf(dx * dx + dy * dy);
+
+					// 直径より少し小さめで判定
+					if (dist <= layout.circleRadius * 2.0f - 2.0f) {
+						isHit = true;
+						break;
+					}
+				}
+			}
+			if (isHit) break;
+		}
+
+		// ぶつかった場合の処理（空きマスを探して配置）
+		if (isHit) {
+			float minDistance = 99999.0f;
+			int hitRow = -1;
+			int hitCol = -1;
+
+			for (int row = 0; row < BOARD_ROWS; ++row) {
+				int colsInRow = (row % 2 == 1) ? BOARD_COLS - 1 : BOARD_COLS;
+				for (int col = 0; col < colsInRow; ++col) {
+					if (board[row][col] == -1) {
+						float dx = pBullet->x - boardPos[row][col].x;
+						float dy = pBullet->y - boardPos[row][col].y;
+						float dist = sqrtf(dx * dx + dy * dy);
+
+						if (dist < minDistance) {
+							minDistance = dist;
+							hitRow = row;
+							hitCol = col;
+						}
+					}
+				}
+			}
+
+			// 空きマスが見つかったら配置
+			if (hitRow != -1 && hitCol != -1) {
+				board[hitRow][hitCol] = pBullet->colorIndex;
+				pBullet->x = boardPos[hitRow][hitCol].x;
+				pBullet->y = boardPos[hitRow][hitCol].y;
+			}
+
+			pBullet->mode = MODE_LANDED; // 着地状態へ
+		}
+		break;
+	}
+	case MODE_LANDED:
+		pBullet->mode = MODE_WAIT;
+		break;
+	case MODE_WAIT:
+		// 次の弾を準備する
+		pBullet->colorIndex = GetRand(COLOR_MAX - 1);
+		pBullet->mode = MODE_STOP;
+		break;
+	}
+}
+
+// 画面描画
+void DrawGame(const Bullet& bullet, int board[BOARD_ROWS][BOARD_COLS], const GameLayout& layout, int bgHandle)
+{
+	DrawGraph(0, 0, bgHandle, TRUE);
+
+	// 盤面（影とボール）の描画
+	for (int row = 0; row < BOARD_ROWS; ++row) {
+		int colsInRow = (row % 2 == 1) ? BOARD_COLS - 1 : BOARD_COLS;
+		for (int col = 0; col < colsInRow; ++col) {
+			float offsetX = (row % 2 == 1) ? layout.circleRadius : 0.0f;
+			float x = layout.boardStartX + col * (layout.circleRadius * 2) + offsetX;
+			float y = layout.boardStartY + row * (layout.circleRadius * 1.8f);
+
+			// 影の描画
+			DrawCircle((int)x, (int)y, (int)layout.circleRadius, GetColor(128, 128, 128), FALSE);
+
+			// ボールがあれば描画
+			if (board[row][col] != -1) {
+				DrawCircle((int)x, (int)y, (int)layout.circleRadius, ballColors[board[row][col]], TRUE);
+			}
+		}
+	}
+
+	// 発射台の角度を示す線
+	DrawLine((int)layout.circleX, (int)layout.circleY, 
+			 (int)(layout.circleX + cos(bullet.angle) * 50), 
+			 (int)(layout.circleY + sin(bullet.angle) * 50), 
+			 GetColor(0, 255, 0));
+
+	// 発射予定、または移動中の弾の描画
+	if (bullet.mode == MODE_STOP || bullet.mode == MODE_MOVE) {
+		float drawX = (bullet.mode == MODE_STOP) ? layout.circleX : bullet.x;
+		float drawY = (bullet.mode == MODE_STOP) ? layout.circleY : bullet.y;
+		DrawCircle((int)drawX, (int)drawY, (int)layout.circleRadius, ballColors[bullet.colorIndex], TRUE);
+	}
+
+	// UI枠線の描画
+	DrawLine(0, 400, WINDOW_WIDTH, 400, GetColor(255, 255, 255));
+	DrawLine(WINDOW_WIDTH / 2 - 150, 50, WINDOW_WIDTH / 2 - 150, WINDOW_HEIGHT, GetColor(255, 255, 255));
+	DrawLine(WINDOW_WIDTH / 2 + 144, 50, WINDOW_WIDTH / 2 + 144, WINDOW_HEIGHT, GetColor(255, 255, 255));
+
+	// デバッグ用情報の描画
+	DrawFormatString(0, 0, GetColor(255, 255, 255), "Bullet X: %.1f Y: %.1f", bullet.x, bullet.y);
+}
